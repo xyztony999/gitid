@@ -217,9 +217,10 @@ function printManagedChanges(changes) {
 
 async function cmdUse({ positional, flags }) {
   const [id] = positional;
-  if (!id) die('用法：gitid use <id> [--local] [--repos <路径>…] [--repos-from <文件|->]');
+  if (!id) die('用法：gitid use <id> [--local] [--repos <路径>…] [--repos-from <文件|->] [--dry-run]');
   const store = loadStore();
   const it = getIdentity(store, id);
+  const dryRun = !!flags['dry-run'];
 
   const repoFlags = flags.repos === undefined ? [] : [].concat(flags.repos);
   const fromFile = flags['repos-from'];
@@ -244,10 +245,10 @@ async function cmdUse({ positional, flags }) {
       info(dim('没有符合条件的仓库'));
       return;
     }
-    const results = core.applyIdentityLocalBatch(store, it, paths);
+    const results = core.applyIdentityLocalBatch(store, it, paths, { dryRun });
     for (const r of results) {
       if (r.ok) {
-        info(`已将身份 ${bold(id)} —— ${it.name} <${it.email}> 应用于${bold('本地')}（${r.path}）`);
+        info(`${dryRun ? '预览：将' : '已'}把身份 ${bold(id)} —— ${it.name} <${it.email}> 应用于${bold('本地')}（${r.path}）${dryRun ? dim('（未写入）') : ''}`);
         printChanges(r.changes);
       } else {
         fail(r.error);
@@ -260,13 +261,17 @@ async function cmdUse({ positional, flags }) {
   const scope = flags.local ? 'local' : 'global';
   if (scope === 'local' && !repoRoot()) die('当前目录不在 git 仓库内（该操作需要 --local 作用域的仓库上下文）');
 
-  const changes = applyIdentity(it, scope, { store });
+  const changes = applyIdentity(it, scope, { store, dryRun });
   const where = scope === 'local' ? `${bold('当前仓库')}（${repoRoot()}）` : bold('全局');
-  info(`已将身份 ${bold(id)} —— ${it.name} <${it.email}> 应用于${where}`);
+  info(`${dryRun ? '预览：将' : '已'}把身份 ${bold(id)} —— ${it.name} <${it.email}> 应用于${where}${dryRun ? dim('（未写入）') : ''}`);
   printChanges(changes);
   if (scope === 'global') {
-    const refreshed = core.refreshIdentitySnippet(store, id);
-    if (refreshed) info(dim(`refresh snippet ${id}`));
+    if (dryRun) {
+      if (core.identityGitdirs(it).length) info(dim(`将刷新 snippet ${id}（预览不写入）`));
+    } else {
+      const refreshed = core.refreshIdentitySnippet(store, id);
+      if (refreshed) info(dim(`refresh snippet ${id}`));
+    }
     const root = repoRoot();
     if (root) {
       const l = readApplied('local', store, { cwd: root });
@@ -296,8 +301,21 @@ function sourceArrow(origin) {
   return `← includeIf${file}`;
 }
 
-async function cmdCurrent() {
+async function cmdCurrent({ flags } = {}) {
   const store = loadStore();
+
+  // 提示符集成：单行无色输出（id / manual / none），供 starship、oh-my-posh、PS1 嵌入；
+  // 快路径——只查 effective name/email + 档案匹配，跳过来源标注与凭据探测
+  const fmt = flags && flags.format && flags.format !== true ? String(flags.format) : undefined;
+  if (fmt) {
+    if (fmt !== 'prompt') die('--format 仅支持 prompt（提示符单行输出）');
+    const cwd = repoRoot() || undefined;
+    const name = core.cfgGetEffective('user.name', { cwd });
+    const email = core.cfgGetEffective('user.email', { cwd });
+    info(core.matchIdentity(store, name, email) || (name !== undefined || email !== undefined ? 'manual' : 'none'));
+    return;
+  }
+
   const root = repoRoot();
   const cwd = root || undefined;
   const l = root ? readApplied('local', store, { cwd: root }) : null;
@@ -391,6 +409,7 @@ async function cmdRemove({ positional }) {
   const store = loadStore();
   const result = core.removeIdentity(store, id);
   saveStore(store);
+  printDriftWarning(result.drift);
   printManagedChanges(result.changes.filter((ch) => ch.action !== 'removed'));
   info(`已删除身份档案 ${bold(id)}${dim('（已写入 git 配置的值不受影响）')}`);
   if (result.changes.some((ch) => ch.action === 'removed')) info(dim(`removed ${id}`));
@@ -411,6 +430,13 @@ function cmdBind({ positional, flags }) {
   printManagedChanges(result.changes);
 }
 
+function printDriftWarning(drift) {
+  if (!drift || !drift.drift) return;
+  const keys = (drift.keys || []).join('、');
+  info(yellow(`片段已被手改，与档案期望不一致${keys ? `（差异键：${keys}）` : ''}——回收将丢弃这些修改`));
+  info(dim('片段是 gitid 托管的生成物；如需保留请先自行复制该文件'));
+}
+
 function cmdUnbind({ positional, flags }) {
   const [id] = positional;
   const dir = flags.dir && flags.dir !== true ? String(flags.dir) : undefined;
@@ -419,6 +445,7 @@ function cmdUnbind({ positional, flags }) {
   const result = core.unbindGitdir(store, { id, dir });
   saveStore(store);
   info(`已解除目录绑定（${result.id}）`);
+  printDriftWarning(result.drift);
   printManagedChanges(result.changes);
 }
 
@@ -664,31 +691,35 @@ async function cmdCredential({ positional, flags }) {
 async function cmdAudit({ positional, flags }) {
   const repo = positional[0] || process.cwd();
   const expectId = flags.expect && flags.expect !== true ? String(flags.expect) : undefined;
+  const strict = !!flags.strict;
+  if (strict && !expectId) die('audit --strict 需要与 --expect 一起使用（门禁需要期望身份）');
   const report = core.auditRepo(loadStore(), repo, { expectId });
   if (flags.json) {
     info(JSON.stringify(report, null, 2));
-    return;
-  }
-  if (!report.authors.length) {
-    info(`仓库 ${report.repo} 尚无提交`);
   } else {
-    const table = [['count', 'name', 'email', '匹配档案', '污染?']];
-    for (const a of report.authors) {
-      table.push([
-        String(a.count),
-        a.name,
-        a.email,
-        a.matchId || dim('手配'),
-        expectId ? (a.polluted ? yellow('是') : '否') : '',
-      ]);
+    if (!report.authors.length) {
+      info(`仓库 ${report.repo} 尚无提交`);
+    } else {
+      const table = [['count', 'name', 'email', '匹配档案', '污染?']];
+      for (const a of report.authors) {
+        table.push([
+          String(a.count),
+          a.name,
+          a.email,
+          a.matchId || dim('手配'),
+          expectId ? (a.polluted ? yellow('是') : '否') : '',
+        ]);
+      }
+      printTable(table, { indent: '' });
     }
-    printTable(table, { indent: '' });
+    if (report.mailmapSuggestion) {
+      info('');
+      info(dim('mailmap 建议（只展示，不写入 .mailmap）'));
+      info(report.mailmapSuggestion);
+    }
   }
-  if (report.mailmapSuggestion) {
-    info('');
-    info(dim('mailmap 建议（只展示，不写入 .mailmap）'));
-    info(report.mailmapSuggestion);
-  }
+  // CI / 提交前门禁：期望身份下存在污染作者 → 退出码 2（opt-in，不改变默认语义）
+  if (strict && report.authors.some((a) => a.polluted)) process.exitCode = 2;
 }
 
 async function cmdDoctor({ positional, flags }) {
@@ -699,7 +730,10 @@ async function cmdDoctor({ positional, flags }) {
   } else {
     const table = [['级别', '检查项', '说明']];
     for (const c of report.checks) {
-      const level = c.level === 'fail' ? red('fail') : c.level === 'warn' ? yellow('warn') : green('ok');
+      const level = c.level === 'fail' ? red('fail')
+        : c.level === 'warn' ? yellow('warn')
+        : c.level === 'info' ? cyan('info')
+        : green('ok');
       table.push([level, c.id, c.message]);
     }
     printTable(table, { indent: '' });
@@ -727,12 +761,14 @@ function cmdHelp() {
   info(`      ${dim('--insteadOf 原始地址=替换地址 可重复：随身份切换 URL 重写（镜像加速/多账号协议），凭据归 GCM/SSH')}`);
   info(`      ${dim('--account host=用户名 可重复：凭据账号选择器（GCM 按 username 取凭据，token 不入档案）')}`);
   info(`  ${PROGRAM} list                ${dim('列出所有身份（★=当前全局 ◆=当前仓库本地覆盖；含绑定目录）')}`);
-  info(`  ${PROGRAM} use <id> [--local] [--repos <路径>…] [--repos-from <文件|->] [--include-unknown]`);
+  info(`  ${PROGRAM} use <id> [--local] [--repos <路径>…] [--repos-from <文件|->] [--include-unknown] [--dry-run]`);
   info(`      ${dim('应用身份：默认写入全局，--local 仅当前仓库；--repos / --repos-from 强制逐仓本地写入')}`);
   info(`      ${dim('全局 use 若该身份已有目录绑定，只刷新其 snippet，不增删绑定')}`);
   info(`      ${dim('--repos-from 读 scan --json，默认只取 missing；--include-unknown 另含 unknown')}`);
+  info(`      ${dim('--dry-run 预览将写入/将清除的键（与真跑同一算法），不写 git 配置与片段')}`);
   info(`  ${PROGRAM} local <id>          ${dim('等价于 use <id> --local（亦可带 --repos / --repos-from）')}`);
-  info(`  ${PROGRAM} current             ${dim('查看当前目录生效身份与来源（本地覆盖 → 目录绑定 → 全局回退）')}`);
+  info(`  ${PROGRAM} current [--format prompt]  ${dim('查看生效身份与来源（本地覆盖 → 目录绑定 → 全局回退）')}`);
+  info(`      ${dim('--format prompt 输出单行 id/manual/none，供 shell 提示符嵌入（无色无图标）')}`);
   info(`  ${PROGRAM} bind <id> --dir <路径>`);
   info(`      ${dim('把身份绑定到目录树：立即写 snippet + includeIf（目录不存在也可绑定）')}`);
   info(`  ${PROGRAM} unbind <id> [--dir <路径>]`);
@@ -747,9 +783,10 @@ function cmdHelp() {
   info(`      ${dim('扫描目录下所有 git 仓库，审计身份配置与远程镜像状态（默认深度 6，不深入仓库内部）')}`);
   info(`      ${dim('来源 local / includeIf / global；▣ 表示生效来自目录绑定')}`);
   info(`      ${dim('--save 把目录与深度存为默认；--json / --format 导出，--output 写入文件')}`);
-  info(`  ${PROGRAM} audit [仓库] [--expect <id>] [--json]`);
+  info(`  ${PROGRAM} audit [仓库] [--expect <id>] [--strict] [--json]`);
   info(`      ${dim('只读聚合作者 name/email；--expect 把邮箱不等于该身份的作者标为污染；mailmap 只建议不写文件')}`);
-  info(`  ${PROGRAM} doctor [--json]     ${dim('环境体检：git / credential.helper / SSH vs insteadOf / insteadOf 冲突（零 token）')}`);
+  info(`      ${dim('--strict 门禁模式：存在污染作者时退出码 2（CI/提交前拦截，需与 --expect 同用）')}`);
+  info(`  ${PROGRAM} doctor [--json]     ${dim('环境体检：git / credential.helper / SSH vs insteadOf / 冲突 / 目录绑定健康（钩子·片段·漂移·嵌套）')}`);
   info(`  ${PROGRAM} completion <shell>  ${dim('打印 bash|zsh|fish|pwsh 静态补全脚本')}`);
   info(`  ${PROGRAM} remote [list | mirror <url> | unmirror] [--remote <name>]`);
   info(`      ${dim('管理当前仓库远程：mirror 设多个 pushurl，git push 同时推原始远程与镜像（默认 origin）')}`);

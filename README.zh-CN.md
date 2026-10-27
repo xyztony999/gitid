@@ -21,14 +21,18 @@ gitid add work     --name 张三 --email zhangsan@corp.com --signingkey KEY123 -
 
 gitid use work                                 # 切换全局身份
 gitid use personal --local                     # 仅当前仓库用个人身份（本地覆盖）
+gitid use work --dry-run                       # 预览将写入/将清除的键，不落任何配置
+gitid bind work --dir ~/work                   # 把身份绑定到目录树：树下新 clone 自动继承（includeIf）
 gitid current                                  # 查看当前目录生效身份与来源
+gitid current --format prompt                  # 单行 id/manual/none，嵌入 shell 提示符
 gitid scan ~/Projects                          # 批量审计各仓库的身份配置
 gitid scan ~/Projects --save                   # 把它存为默认扫描目录，此后 gitid scan 直接用
 gitid scan ~/Projects --format csv --output report.csv
 gitid import --scan ~/Projects                 # 收编扫描结果中的 ⚠ 手配身份
 gitid use work --repos ~/a --repos ~/b         # 对多仓写入本地身份（全量覆盖）
 gitid audit --expect work                      # 提交作者分布 + mailmap 建议（不写 .mailmap）
-gitid doctor                                   # 环境体检（不读 token、不一键修复）
+gitid audit --expect work --strict             # CI/提交前门禁：存在污染作者退出码 2
+gitid doctor                                   # 环境体检（含目录绑定健康；不读 token、不一键修复）
 gitid remote mirror https://gitee.com/<user>/<repo>.git  # 当前仓库 git push 同时推 GitHub 与 gitee
 ```
 
@@ -38,14 +42,16 @@ gitid remote mirror https://gitee.com/<user>/<repo>.git  # 当前仓库 git push
 |------|------|
 | `add <id> --name --email [--signingkey] [--gpgsign] [--format openpgp\|ssh\|x509] [--set k=v]` | 新增/更新身份档案（重复 add 为覆盖更新）。省略 `--format` 则档案不声明 `gpg.format`，应用时会 unset |
 | `list` | 列出所有身份（★ 当前全局 ◆ 当前仓库本地覆盖） |
-| `use <id> [--local] [--repos <path>…]` / `local <id>` | 应用身份：默认全局；`--local` 或 `--repos` 对每个仓库本地全量覆盖 |
-| `current` | 生效身份及每键来源（本地覆盖 → 全局回退） |
+| `use <id> [--local] [--repos <path>…] [--dry-run]` / `local <id>` | 应用身份：默认全局；`--local` 或 `--repos` 对每个仓库本地全量覆盖；`--dry-run` 与真跑同一算法只算不写（批量含将失败路径时退出码 2，可作 preflight） |
+| `current [--format prompt]` | 生效身份及每键来源（本地覆盖 → 目录绑定 → 全局回退）；`--format prompt` 输出单行 `id`/`manual`/`none` 供 shell 提示符嵌入 |
+| `bind <id> --dir <路径>` | 把身份绑定到目录树：立即物化片段 + includeIf（目录不存在也可绑定），树下仓库（含新 clone）自动继承 |
+| `unbind <id> [--dir <路径>]` | 解除目录绑定并回收托管片段；回收前检测片段是否被手改，如实警告 |
 | `unset [--local\|--global]` | 清除身份键（默认 --local，含 `gpg.format`） |
 | `remove <id>` | 删除身份档案（不影响已写入的 git 配置） |
 | `import [--as <id>] [--scan [目录]]` | 导入现有全局 git 身份，或收编扫描中的 ⚠ 手配 |
 | `scan [目录] [--depth N] [--save] [--format json\|markdown\|csv]` | 扫描 git 仓库审计身份与远程镜像状态（✓ 正常 / ✗ 缺失 / ⚠ 手配 / ◆ 本地覆盖 / ⊕ 镜像推送）；`--save` 将目录与深度存为默认，桌面端共用 |
-| `audit [仓库] [--expect <id>]` | 聚合作者分布；对照期望身份标污染；打印 mailmap 建议（**不写** `.mailmap`） |
-| `doctor` | 只读环境体检：git 版本、凭据助手、SSH 与 insteadOf、insteadOf 冲突 |
+| `audit [仓库] [--expect <id>] [--strict]` | 聚合作者分布；对照期望身份标污染；打印 mailmap 建议（**不写** `.mailmap`）；`--strict` 门禁模式存在污染作者时退出码 2 |
+| `doctor` | 只读环境体检：git 版本、凭据助手、SSH 与 insteadOf、insteadOf 冲突、目录绑定健康（include 钩子 / 片段缺失与孤儿 / 绑定目录失效 / 嵌套 / 手改漂移） |
 | `completion <bash\|zsh\|fish\|pwsh>` | 打印静态补全脚本 |
 | `remote [list \| mirror <url> \| unmirror] [--remote <name>]` | 当前仓库远程镜像管理：`mirror` 设多 pushurl 使 `git push` 同时推原始远程与镜像；fetch 与凭据（GCM/SSH）不受影响 |
 | `credential [list \| login <host> \| set <host> <user> \| remove <host>]` | 凭据管道：token 经 git credential 协议直达 helper（GCM/钥匙串），gitid 不留存不回显；`login` 推荐（GCM 自身弹窗），`set` 走隐藏输入/管道粘贴 PAT |
@@ -72,10 +78,25 @@ gitid add work --name 张三 --email z@corp.com \
 
 完整帮助：`gitid help`。
 
+## 目录级身份绑定（includeIf.gitdir）
+
+把身份绑到一棵目录树，树下所有仓库（包括之后新 clone 的）自动继承该身份，不必逐仓写 local：
+
+```bash
+gitid bind work --dir ~/work            # 绑定：立即写托管片段与 includeIf 规则
+gitid unbind work --dir ~/work          # 解绑并回收片段
+```
+
+- 生效优先级由 git 计算：**local > 目录绑定 > global**；`gitid current` / `scan` 用 `--show-origin` 标注来源（▣ 表示来自目录绑定）。
+- 规则不进 `~/.gitconfig` 正文：gitid 只在自己的配置目录维护 `includes.gitconfig`（includeIf 规则）与 `snippets/<id>.gitconfig`（身份键），全局仅一条稳定的 include 钩子（ADR-018）。
+- 片段是 gitid 托管的生成物：改档案或全局 `use` 会刷新对应片段；`unbind` / `remove` 回收，回收前检测手改并如实警告。
+- 同一路径只能绑一个身份；祖先/后代嵌套允许，更深的目录胜出。`gitid doctor` 体检整条链路（钩子/片段/目录/嵌套/漂移）。
+
 ## 设计要点
 
 - **档案与配置分离**：展示"当前身份"时用生效 name+email 对档案无状态匹配，永不与 git 实际配置漂移（ADR-002）。无「已应用」标记，无后台自动切换。
 - **use 为全量覆盖**：切换到无签名身份时自动清理 `user.signingkey` / `commit.gpgsign` / `gpg.format`，不残留（ADR-003）；extras 与 insteadOf URL 重写、凭据选择器同样切换即清理（ADR-016/017）
+- **目录绑定用 git 原生 includeIf**：规则只写托管片段，生效由 git 计算；无守护进程、无 git 钩子（ADR-018）
 - **凭据零接触**：gitid 是凭据管道而非仓库——token 经 stdin→git credential 协议直达 helper/钥匙串，不落档案、不日志、不回显；身份只带"选哪个账号"的选择器（ADR-017）
 - **原子写入**：档案 tmp+rename 落盘，权限 0600（ADR-007）
 
@@ -84,7 +105,7 @@ gitid add work --name 张三 --email z@corp.com \
 ## 开发
 
 ```bash
-cd cli && npm test                 # e2e 29 例，沙箱 HOME 隔离，不触碰真实 ~/.gitconfig
+cd cli && npm test                 # e2e 39 例，沙箱 HOME 隔离，不触碰真实 ~/.gitconfig
 cd desktop && npm test             # 核心字节一致 + 沙箱应用
 cd desktop && npm run build:renderer
 ```
@@ -133,7 +154,7 @@ git tag v0.1.0 && git push github v0.1.0 && git push origin v0.1.0
 |------|------|
 | CLI 实现 | `cli/`（bin/ 入口 + lib/ 共用核心 + test/） |
 | 桌面端实现 | `desktop/`（main/ 主进程 + renderer/ Vue3 渲染层 + scripts/） |
-| 设计文档 | `docs/`（设计决策 ADR-001~017 / 对象模型 / 架构） |
+| 设计文档 | `docs/`（设计决策 ADR-001~018 / 对象模型 / 架构） |
 | CI/CD | `.github/workflows/`（Actions 发版/日常测试）+ `.workflow/`（Gitee Go） |
 
 ## License

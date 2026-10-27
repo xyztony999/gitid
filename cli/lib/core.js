@@ -330,23 +330,28 @@ function atomicWriteManaged(file, content) {
   }
 }
 
+// 键序固定：name/email → 签名三键 → extra → insteadOf → accounts（dry-run 漂移比对依赖同序）
+function writeKeysToGitConfig(file, it) {
+  const set = (key, value) => {
+    git(['config', '--file', file, key, String(value)]);
+  };
+  set('user.name', it.name);
+  set('user.email', it.email);
+  if (it.signingkey) set('user.signingkey', it.signingkey);
+  if (it.gpgsign === true) set('commit.gpgsign', 'true');
+  if (it.gpgFormat) set('gpg.format', it.gpgFormat);
+  for (const [k, v] of Object.entries(it.extra || {})) set(k, v);
+  for (const p of it.insteadOf || []) set(insteadOfConfigKey(p), p.original);
+  for (const a of it.accounts || []) set(accountConfigKey(a), a.username);
+}
+
 function writeIdentitySnippet(id, it) {
   const file = snippetFilePath(id);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp-${process.pid}`;
   try {
     fs.writeFileSync(tmp, '', { mode: 0o600 });
-    const set = (key, value) => {
-      git(['config', '--file', tmp, key, String(value)]);
-    };
-    set('user.name', it.name);
-    set('user.email', it.email);
-    if (it.signingkey) set('user.signingkey', it.signingkey);
-    if (it.gpgsign === true) set('commit.gpgsign', 'true');
-    if (it.gpgFormat) set('gpg.format', it.gpgFormat);
-    for (const [k, v] of Object.entries(it.extra || {})) set(k, v);
-    for (const p of it.insteadOf || []) set(insteadOfConfigKey(p), p.original);
-    for (const a of it.accounts || []) set(accountConfigKey(a), a.username);
+    writeKeysToGitConfig(tmp, it);
     try {
       fs.renameSync(tmp, file);
     } catch (e) {
@@ -361,6 +366,48 @@ function writeIdentitySnippet(id, it) {
     try { fs.unlinkSync(tmp); } catch {}
     if (e instanceof GitidError) throw new GitidError(`无法写入 include 片段：${e.message}`, 2);
     throw new GitidError(`无法写入 include 片段：${e.message}`, 2);
+  }
+}
+
+// 只读探测 include 钩子是否就位（不写，与 ensureIncludeHook 同一匹配规则）
+function includeHookPresent() {
+  const target = includesFilePath();
+  const r = git(['config', '--global', '--get-all', 'include.path'], { allowFail: true });
+  const paths = r.ok ? r.out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
+  return paths.some((p) => sameFsPath(p, target));
+}
+
+// 片段漂移检测：期望内容用同一键序经 git 写临时文件重建，再与磁盘逐字节比对——
+// 不模拟 git 的值转义，保证与 writeIdentitySnippet 产物同构。
+// 返回 null=片段缺失（由 bind-snippet-missing 负责）；unknown=true=无法比对（调用方降级）。
+function checkSnippetDrift(id, it) {
+  const file = snippetFilePath(id);
+  let disk;
+  try { disk = fs.readFileSync(file, 'utf8'); } catch { return null; }
+  const tmp = `${file}.expected-${process.pid}`;
+  try {
+    fs.mkdirSync(path.dirname(tmp), { recursive: true });
+    fs.writeFileSync(tmp, '', { mode: 0o600 });
+    writeKeysToGitConfig(tmp, it);
+    const expected = fs.readFileSync(tmp, 'utf8');
+    if (disk === expected) return { id, drift: false };
+    // 键级差异仅用于警告摘要：两边 --list 输出排序后逐行比对
+    const list = (f) => git(['config', '--list', '--file', f], { allowFail: true }).out
+      .split(/\r?\n/).filter(Boolean).sort();
+    const a = list(file);
+    const b = list(tmp);
+    const keys = [];
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      if (a[i] !== b[i]) {
+        const k = String(a[i] ?? b[i]).split('=')[0];
+        if (!keys.includes(k)) keys.push(k);
+      }
+    }
+    return { id, drift: true, keys };
+  } catch {
+    return { id, drift: false, unknown: true };
+  } finally {
+    try { fs.unlinkSync(tmp); } catch {}
   }
 }
 
@@ -500,6 +547,8 @@ function unbindGitdir(store, { id, dir } = {}) {
   const nextIt = { ...it };
   if (next.length) nextIt.gitdirs = next;
   else delete nextIt.gitdirs;
+  // 回收前漂移检测：片段将被删除时，如实报告与档案期望的差异（H3）
+  const drift = !next.length ? checkSnippetDrift(targetId, it) : null;
   const preview = { ...store, identities: { ...store.identities, [targetId]: nextIt } };
   try {
     rebuildIncludes(preview);
@@ -511,7 +560,7 @@ function unbindGitdir(store, { id, dir } = {}) {
       { action: 'rewrite', key: 'includes' },
     ];
     if (removedSnippet) changes.push({ action: 'remove', key: 'snippet' });
-    return { id: targetId, dir: normalized, gitdirs: next, changes };
+    return { id: targetId, dir: normalized, gitdirs: next, changes, drift };
   } catch (e) {
     if (e instanceof GitidError) throw e;
     throw new GitidError(`无法写入 include 片段：${e.message}`, 2);
@@ -521,13 +570,15 @@ function unbindGitdir(store, { id, dir } = {}) {
 function removeIdentity(store, id) {
   const it = getIdentity(store, id);
   const changes = [];
+  let drift = null;
   if (identityGitdirs(it).length) {
     const recycled = unbindGitdir(store, { id });
     changes.push(...recycled.changes);
+    drift = recycled.drift;
   }
   delete store.identities[id];
   changes.push({ action: 'removed', key: id });
-  return { id, changes };
+  return { id, changes, drift };
 }
 
 function globalGitconfigPath() {
@@ -574,8 +625,9 @@ function cfgGetOrigin(key, { cwd } = {}) {
 }
 
 // 全量覆盖语义：身份没有的键（signingkey/gpgsign/gpg.format/extra/insteadOf）会被 unset，
-// 不残留上一身份的签名、格式与 URL 重写配置（ADR-003/016）
-function applyIdentity(it, scope, { cwd, store } = {}) {
+// 不残留上一身份的签名、格式与 URL 重写配置（ADR-003/016）。
+// dryRun=true 时与真跑同一算法只算不写：before 采集与 cleanupKeys 计算照常，changes 即预览。
+function applyIdentity(it, scope, { cwd, store, dryRun = false } = {}) {
   const before = {};
   const watch = new Set(IDENTITY_KEYS);
   for (const key of IDENTITY_KEYS) watch.add(key);
@@ -598,19 +650,21 @@ function applyIdentity(it, scope, { cwd, store } = {}) {
   }
   for (const key of watch) before[key] = cfgGet(scope, key, { cwd });
 
-  for (const key of cleanupKeys) cfgUnset(scope, key, { cwd });
+  if (!dryRun) {
+    for (const key of cleanupKeys) cfgUnset(scope, key, { cwd });
 
-  cfgSet(scope, 'user.name', it.name, { cwd });
-  cfgSet(scope, 'user.email', it.email, { cwd });
-  if (it.signingkey) cfgSet(scope, 'user.signingkey', it.signingkey, { cwd });
-  else cfgUnset(scope, 'user.signingkey', { cwd });
-  if (it.gpgsign === true) cfgSet(scope, 'commit.gpgsign', 'true', { cwd });
-  else cfgUnset(scope, 'commit.gpgsign', { cwd });
-  if (it.gpgFormat) cfgSet(scope, 'gpg.format', it.gpgFormat, { cwd });
-  else cfgUnset(scope, 'gpg.format', { cwd });
-  for (const [k, v] of Object.entries(it.extra || {})) cfgSet(scope, k, v, { cwd });
-  for (const p of it.insteadOf || []) cfgSet(scope, insteadOfConfigKey(p), p.original, { cwd });
-  for (const a of it.accounts || []) cfgSet(scope, accountConfigKey(a), a.username, { cwd });
+    cfgSet(scope, 'user.name', it.name, { cwd });
+    cfgSet(scope, 'user.email', it.email, { cwd });
+    if (it.signingkey) cfgSet(scope, 'user.signingkey', it.signingkey, { cwd });
+    else cfgUnset(scope, 'user.signingkey', { cwd });
+    if (it.gpgsign === true) cfgSet(scope, 'commit.gpgsign', 'true', { cwd });
+    else cfgUnset(scope, 'commit.gpgsign', { cwd });
+    if (it.gpgFormat) cfgSet(scope, 'gpg.format', it.gpgFormat, { cwd });
+    else cfgUnset(scope, 'gpg.format', { cwd });
+    for (const [k, v] of Object.entries(it.extra || {})) cfgSet(scope, k, v, { cwd });
+    for (const p of it.insteadOf || []) cfgSet(scope, insteadOfConfigKey(p), p.original, { cwd });
+    for (const a of it.accounts || []) cfgSet(scope, accountConfigKey(a), a.username, { cwd });
+  }
 
   const changes = [];
   const record = (key, now) => {
@@ -1049,17 +1103,19 @@ function parseScanReposFrom(jsonText, { includeUnknown = false } = {}) {
   return paths;
 }
 
-function applyIdentityLocalBatch(store, it, repos) {
+function applyIdentityLocalBatch(store, it, repos, { dryRun = false } = {}) {
   const results = [];
   for (const raw of repos) {
     const p = path.resolve(String(raw));
-    const root = repoRoot(p);
+    // 路径不存在时 spawnSync 会因 cwd 缺失报 ENOENT，须先短路成"不是 git 仓库"，按行报错而非整体失败
+    let root = null;
+    if (fs.existsSync(p)) root = repoRoot(p);
     if (!root) {
       results.push({ path: p, ok: false, error: `不是 git 仓库：${p}` });
       continue;
     }
     try {
-      const changes = applyIdentity(it, 'local', { cwd: root, store });
+      const changes = applyIdentity(it, 'local', { cwd: root, store, dryRun });
       results.push({ path: root, ok: true, changes });
     } catch (e) {
       results.push({ path: p, ok: false, error: e.message });
@@ -1304,6 +1360,94 @@ function checkSshInsteadOf(store) {
   return { level: 'ok', message: sshHosts.length ? 'SSH 配置无需与 insteadOf 对照' : '无 SSH 形式的 insteadOf' };
 }
 
+// 绑定健康体检（H2，全只读）：钩子/片段/目录/嵌套/漂移六项；完全无绑定痕迹时收敛为一行 ok
+function bindingHealthChecks(store) {
+  const bindings = [];
+  for (const [id, it] of Object.entries((store && store.identities) || {})) {
+    const dirs = identityGitdirs(it);
+    if (dirs.length) bindings.push({ id, dirs });
+  }
+  let snippetFiles = [];
+  try {
+    snippetFiles = fs.readdirSync(path.join(gitidDir(), 'snippets')).filter((f) => f.endsWith('.gitconfig'));
+  } catch { /* snippets 目录不存在 = 无片段 */ }
+  const hooked = includeHookPresent();
+
+  if (!bindings.length && !snippetFiles.length && !hooked) {
+    return [{ id: 'bind-health', level: 'ok', message: '无目录绑定', detail: null }];
+  }
+
+  const checks = [];
+
+  if (bindings.length && !hooked) {
+    checks.push({ id: 'bind-hook', level: 'fail', message: '存在目录绑定但全局 include.path 缺 include 钩子，绑定不生效', detail: includesFilePath() });
+  } else if (!bindings.length && hooked) {
+    checks.push({ id: 'bind-hook', level: 'info', message: '无目录绑定但 include 钩子仍在（无害残留）', detail: null });
+  } else {
+    checks.push({ id: 'bind-hook', level: 'ok', message: 'include 钩子就位', detail: null });
+  }
+
+  const missing = bindings.filter((b) => !fs.existsSync(snippetFilePath(b.id))).map((b) => b.id);
+  if (missing.length) {
+    checks.push({ id: 'bind-snippet-missing', level: 'fail', message: `已绑定身份的 include 片段缺失：${missing.join('、')}`, detail: missing.join(', ') });
+  } else {
+    checks.push({ id: 'bind-snippet-missing', level: 'ok', message: '已绑定身份的片段齐全', detail: null });
+  }
+
+  const ownerIds = new Set(bindings.map((b) => b.id));
+  const orphans = snippetFiles.map((f) => f.replace(/\.gitconfig$/, '')).filter((id) => !ownerIds.has(id));
+  if (orphans.length) {
+    checks.push({ id: 'bind-snippet-orphan', level: 'warn', message: `无主片段（身份已删或未绑定目录）：${orphans.join('、')}`, detail: orphans.join(', ') });
+  } else {
+    checks.push({ id: 'bind-snippet-orphan', level: 'ok', message: '无孤儿片段', detail: null });
+  }
+
+  const gone = [...new Set(bindings.flatMap((b) => b.dirs.filter((d) => !fs.existsSync(d))))];
+  if (gone.length) {
+    checks.push({ id: 'bind-dir-missing', level: 'warn', message: `绑定目录不存在（外接盘未挂载或已被移动）：${gone.join('；')}`, detail: gone.join(', ') });
+  } else {
+    checks.push({ id: 'bind-dir-missing', level: 'ok', message: '绑定目录均存在', detail: null });
+  }
+
+  // 跨身份祖先/后代重叠：includes 按路径长度升序 → 更深者后写、同键胜出，如实声明不裁决
+  const pairs = [];
+  for (const a of bindings) {
+    for (const b of bindings) {
+      if (a.id >= b.id) continue;
+      for (const da of a.dirs) {
+        for (const db of b.dirs) {
+          const x = da.toLowerCase();
+          const y = db.toLowerCase();
+          if (x.startsWith(y) || y.startsWith(x)) pairs.push(`${a.id}: ${da} × ${b.id}: ${db}`);
+        }
+      }
+    }
+  }
+  if (pairs.length) {
+    checks.push({ id: 'bind-nesting', level: 'info', message: '嵌套绑定：更具体（更深）目录的身份生效', detail: pairs.join('; ') });
+  } else {
+    checks.push({ id: 'bind-nesting', level: 'ok', message: '无跨身份嵌套绑定', detail: null });
+  }
+
+  const driftIds = [];
+  const unknownIds = [];
+  for (const b of bindings) {
+    const r = checkSnippetDrift(b.id, store.identities[b.id]);
+    if (!r) continue;
+    if (r.unknown) unknownIds.push(b.id);
+    else if (r.drift) driftIds.push(b.id);
+  }
+  if (driftIds.length) {
+    checks.push({ id: 'bind-snippet-drift', level: 'warn', message: `片段内容与档案期望不一致（被手改）：${driftIds.join('、')}`, detail: driftIds.join(', ') });
+  } else if (unknownIds.length) {
+    checks.push({ id: 'bind-snippet-drift', level: 'info', message: `无法比对片段内容：${unknownIds.join('、')}`, detail: null });
+  } else {
+    checks.push({ id: 'bind-snippet-drift', level: 'ok', message: '片段与档案期望一致', detail: null });
+  }
+
+  return checks;
+}
+
 function runDoctor(store) {
   const checks = [];
   let gitVersion = null;
@@ -1335,6 +1479,8 @@ function runDoctor(store) {
     checks.push({ id: 'insteadof-conflict', level: 'ok', message: 'insteadOf 规则无冲突', detail: null });
   }
 
+  checks.push(...bindingHealthChecks(store));
+
   return { checks, gitVersion, helper };
 }
 
@@ -1358,17 +1504,18 @@ _gitid() {
     return
   fi
   case "\$prev" in
-    --format) COMPREPLY=( $(compgen -W "openpgp ssh x509 json markdown csv" -- "\$cur") ); return ;;
+    --format) COMPREPLY=( $(compgen -W "openpgp ssh x509 json markdown csv prompt" -- "\$cur") ); return ;;
     --repos|--repos-from|--output|--config|--scan|--dir) COMPREPLY=( $(compgen -f -- "\$cur") ); return ;;
     completion) COMPREPLY=( $(compgen -W "bash zsh fish pwsh" -- "\$cur") ); return ;;
   esac
   case "\$cmd" in
     add) COMPREPLY=( $(compgen -W "--name --email --signingkey --gpgsign --format --set --insteadOf --account \$global" -- "\$cur") ) ;;
     bind|unbind) COMPREPLY=( $(compgen -W "--dir \$global" -- "\$cur") ) ;;
-    use|local) COMPREPLY=( $(compgen -W "--local --repos --repos-from --include-unknown \$global" -- "\$cur") ) ;;
+    use|local) COMPREPLY=( $(compgen -W "--local --repos --repos-from --include-unknown --dry-run \$global" -- "\$cur") ) ;;
     import) COMPREPLY=( $(compgen -W "--as --scan --depth --dry-run \$global" -- "\$cur") ) ;;
     scan) COMPREPLY=( $(compgen -W "--depth --save --json --format --output \$global" -- "\$cur") ) ;;
-    audit) COMPREPLY=( $(compgen -W "--expect --json \$global" -- "\$cur") ) ;;
+    audit) COMPREPLY=( $(compgen -W "--expect --json --strict \$global" -- "\$cur") ) ;;
+    current|cur) COMPREPLY=( $(compgen -W "--format \$global" -- "\$cur") ) ;;
     doctor) COMPREPLY=( $(compgen -W "--json \$global" -- "\$cur") ) ;;
     unset) COMPREPLY=( $(compgen -W "--local --global \$global" -- "\$cur") ) ;;
     remote) COMPREPLY=( $(compgen -W "list mirror unmirror --remote \$global" -- "\$cur") ) ;;
@@ -1412,10 +1559,11 @@ _gitid() {
   case \$words[2] in
     add) _arguments '--name[姓名]' '--email[邮箱]' '--signingkey[签名键]' '--gpgsign' '--format[签名格式]:fmt:(openpgp ssh x509)' '--set[自定义键]' '--insteadOf[URL重写]' '--account[凭据选择器]' ;;
     bind|unbind) _arguments '--dir[目录]:dir:_files -/' ;;
-    use|local) _arguments '--local' '--repos[仓库路径]:path:_files -/' '--repos-from[scan JSON]:file:_files' '--include-unknown' ;;
+    use|local) _arguments '--local' '--repos[仓库路径]:path:_files -/' '--repos-from[scan JSON]:file:_files' '--include-unknown' '--dry-run' ;;
     import) _arguments '--as[id]' '--scan[扫描收编]:dir:_files -/' '--depth[深度]' '--dry-run' ;;
     scan) _arguments '--depth[深度]' '--save' '--json' '--format[导出格式]:fmt:(json markdown csv)' '--output[文件]:file:_files' ;;
-    audit) _arguments '--expect[档案 id]' '--json' ;;
+    audit) _arguments '--expect[档案 id]' '--json' '--strict' ;;
+    current|cur) _arguments '--format[提示符单行输出]:fmt:(prompt)' ;;
     doctor) _arguments '--json' ;;
     completion) _arguments '1:shell:(bash zsh fish pwsh)' ;;
   esac
@@ -1434,10 +1582,11 @@ for c in add list ls use local current cur unset remove rm import scan remote cr
 end
 complete -c gitid -n "__fish_seen_subcommand_from add" -l name -l email -l signingkey -l gpgsign -l format -l set -l insteadOf -l account
 complete -c gitid -n "__fish_seen_subcommand_from bind unbind" -l dir
-complete -c gitid -n "__fish_seen_subcommand_from use local" -l local -l repos -l repos-from -l include-unknown
+complete -c gitid -n "__fish_seen_subcommand_from use local" -l local -l repos -l repos-from -l include-unknown -l dry-run
 complete -c gitid -n "__fish_seen_subcommand_from import" -l as -l scan -l depth -l dry-run
 complete -c gitid -n "__fish_seen_subcommand_from scan" -l depth -l save -l json -l format -l output
-complete -c gitid -n "__fish_seen_subcommand_from audit" -l expect -l json
+complete -c gitid -n "__fish_seen_subcommand_from audit" -l expect -l json -l strict
+complete -c gitid -n "__fish_seen_subcommand_from current cur" -l format
 complete -c gitid -n "__fish_seen_subcommand_from doctor" -l json
 complete -c gitid -n "__fish_seen_subcommand_from unset" -l local -l global
 complete -c gitid -n "__fish_seen_subcommand_from completion" -a "bash zsh fish pwsh"
@@ -1454,10 +1603,11 @@ Register-ArgumentCompleter -Native -CommandName gitid, git-id -ScriptBlock {
   \$opts = switch (\$cmd) {
     'add' { @('--name','--email','--signingkey','--gpgsign','--format','--set','--insteadOf','--account') }
     { \$_ -in 'bind','unbind' } { @('--dir') }
-    { \$_ -in 'use','local' } { @('--local','--repos','--repos-from','--include-unknown') }
+    { \$_ -in 'use','local' } { @('--local','--repos','--repos-from','--include-unknown','--dry-run') }
     'import' { @('--as','--scan','--depth','--dry-run') }
     'scan' { @('--depth','--save','--json','--format','--output') }
-    'audit' { @('--expect','--json') }
+    'audit' { @('--expect','--json','--strict') }
+    { \$_ -in 'current','cur' } { @('--format') }
     'doctor' { @('--json') }
     'unset' { @('--local','--global') }
     'completion' { @('bash','zsh','fish','pwsh') }

@@ -25,6 +25,12 @@ pipeline:
     status: complete
     note: "2026-10-11 Gate 1 四条 WARN 已按设计默认落地；CLI B1–B7 与桌面 F1–F4 已完成（bind/unbind IPC + 审计页绑定 + 身份 gitdirs）"
 
+  - id: gitid-increment-hardening
+    title: "增量：includeIf 收尾与切换安全（dry-run / 门禁 / prompt / doctor 体检）"
+    path: "05-reports/d0-increment-2026-10-27-hardening.md"
+    status: complete
+    note: "2026-10-27 Gate 1 六项默认用户已确认；H1~H6 全部交付（CLI 39/39 绿、desktop 8 绿 1 skip + build 绿、ADR-018 补录）；Gate 2 见 05-reports/gate2-increment-2026-10-27-hardening.md（顺手修复 use --repos 不存在路径的既有边界）"
+
 reference:
   - title: "设计决策（ADR）"
     path: "../knowledge/design-decisions/index.md"
@@ -43,15 +49,15 @@ modules:
   - name: cli
     domain: tool
     stages:
-      requirement: { status: complete, note: "2026-10-11 增量 D0/D2：bind/unbind、gitdirs[]、current/scan 来源 includeIf；P-01~P-06 保持" }
-      api: { status: complete, note: "2026-10-11 D3：02-detailed/api/cli-includeif.md" }
-      interaction: { status: complete, note: "CLI 人读仍中文；completion 将含 bind/unbind" }
-      backend: { status: complete, note: "2026-10-11 B1–B7：bind/unbind 立即物化 snippet+includeIf；current/scan --show-origin；use/add 只刷新已有 snippet；remove 回收片段；34/34 沙箱 e2e 绿" }
+      requirement: { status: complete, note: "2026-10-27 hardening 增量 D0/D2：use --dry-run、audit --strict、current --format prompt、doctor 绑定体检、unbind 漂移检测；P-01~P-06 保持" }
+      api: { status: complete, note: "2026-10-27 D3：02-detailed/api/cli-hardening.md（v1.1 含实现期偏差）" }
+      interaction: { status: complete, note: "CLI 人读仍中文；completion 四 shell 含新旗标" }
+      backend: { status: complete, note: "2026-10-27：applyIdentity dryRun 同算法只算不写；bindingHealthChecks 六项；checkSnippetDrift 键级漂移；修复 use --repos 不存在路径误报既有边界；39/39 沙箱 e2e 绿" }
       frontend: { status: todo, note: "无前端（由 desktop 模块承担）" }
-      validation: { status: complete, note: "CLI 34/34 绿；桌面端 F1–F4 已接，见 desktop.validation" }
+      validation: { status: complete, note: "CLI 39/39 绿；desktop i18n 词条 + 8 绿 1 skip，见 desktop.validation" }
     gates:
-      gate1: { status: accepted, note: "2026-10-11 用户接受 4 条 WARN 按设计默认落地" }
-      gate2: { status: complete, note: "CLI CRITICAL 通过；桌面端 F1–F4 已交付，见 gate2 报告" }
+      gate1: { status: accepted, note: "2026-10-27 用户确认 6 项方案默认（strict opt-in / 手改默认回收 / 批量预览 exitCode 同真跑 / prompt 三态 / 桌面预览另立 / ADR-018 补录）" }
+      gate2: { status: complete, note: "CRITICAL EC-01~06 通过；1 项既有边界修复记入契约 v1.1；见 gate2 报告" }
 
   - name: desktop
     domain: tool

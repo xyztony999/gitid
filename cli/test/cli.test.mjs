@@ -625,7 +625,7 @@ test('doctor 结构', () => {
   const fail = sb.run(['doctor', '--json']);
   assert.equal(fail.code, 2, fail.err);
   const report = JSON.parse(fail.out);
-  assert.deepEqual(report.checks.map((c) => c.id), ['git-version', 'credential-helper', 'ssh-insteadof', 'insteadof-conflict']);
+  assert.deepEqual(report.checks.map((c) => c.id), ['git-version', 'credential-helper', 'ssh-insteadof', 'insteadof-conflict', 'bind-health']);
   assert.ok(report.checks.every((c) => ['ok', 'warn', 'fail'].includes(c.level)));
   assert.equal(report.checks.find((c) => c.id === 'credential-helper').level, 'fail');
   assert.ok(!JSON.stringify(report).toLowerCase().includes('token'));
@@ -828,4 +828,179 @@ test('改档案后已有 snippet 被刷新', () => {
   const store = JSON.parse(fs.readFileSync(sb.env.GITID_CONFIG, 'utf8'));
   assert.ok(Array.isArray(store.identities.work.gitdirs));
   assert.ok(store.identities.work.gitdirs.length >= 1);
+});
+
+test('use --dry-run：与真跑同算法只算不写（全局/本地/批量/绑定提示）', () => {
+  const sb = makeSandbox();
+  sb.run(['add', 'work', '--name', '张三', '--email', 'zhangsan@corp.com', '--signingkey', 'KEY123', '--gpgsign', '--format', 'ssh']);
+  sb.run(['add', 'personal', '--name', 'tony', '--email', 'tony@me.dev']);
+  assert.equal(sb.run(['use', 'work']).code, 0);
+
+  const repo = sb.repo('demo');
+
+  // 全局预览：切 personal 将清除签名三键；git 配置保持 work
+  const g = sb.run(['use', 'personal', '--dry-run']);
+  assert.equal(g.code, 0, g.err);
+  assert.match(g.out, /预览/);
+  assert.match(g.out, /已清除/);
+  assert.equal(sb.git(['config', '--global', '--get', 'user.email']).out, 'zhangsan@corp.com');
+  assert.equal(sb.git(['config', '--global', '--get', 'user.signingkey']).out, 'KEY123');
+  assert.equal(sb.git(['config', '--global', '--get', 'commit.gpgsign']).out, 'true');
+
+  // 本地预览：仓库 local 不被写入
+  const l = sb.run(['use', 'personal', '--dry-run', '--local'], repo);
+  assert.equal(l.code, 0, l.err);
+  assert.match(l.out, /预览/);
+  assert.notEqual(sb.git(['config', '--local', '--get', 'user.email'], repo).code, 0);
+
+  // 批量预览：坏路径如实报错且退出码 2（preflight 语义）；好路径不写入
+  const bad = path.join(sb.home, 'not-a-repo');
+  const b = sb.run(['use', 'personal', '--dry-run', '--repos', repo, '--repos', bad]);
+  assert.equal(b.code, 2, b.out);
+  assert.match(b.err, /不是 git 仓库/);
+  assert.notEqual(sb.git(['config', '--local', '--get', 'user.email'], repo).code, 0);
+
+  // 有目录绑定的身份全局预览：提示将刷新 snippet，但不改动已有片段内容之外的任何状态
+  const workRoot = path.join(sb.home, 'worktree');
+  fs.mkdirSync(workRoot, { recursive: true });
+  assert.equal(sb.run(['bind', 'personal', '--dir', workRoot]).code, 0);
+  const g2 = sb.run(['use', 'personal', '--dry-run']);
+  assert.equal(g2.code, 0, g2.err);
+  assert.match(g2.out, /将刷新 snippet personal/);
+  const snippet = path.join(path.dirname(sb.env.GITID_CONFIG), 'snippets', 'personal.gitconfig');
+  assert.match(fs.readFileSync(snippet, 'utf8'), /tony@me\.dev/);
+});
+
+test('audit --strict：污染门禁退出码（opt-in）', () => {
+  const sb = makeSandbox();
+  sb.run(['add', 'work', '--name', '张三', '--email', 'zhangsan@corp.com']);
+  const repo = sb.repo('gate');
+  sb.git(['config', '--local', 'user.name', '张三'], repo);
+  sb.git(['config', '--local', 'user.email', 'zhangsan@corp.com'], repo);
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'a');
+  assert.equal(sb.git(['add', 'a.txt'], repo).code, 0);
+  assert.equal(sb.git(['commit', '-q', '-m', 'c1'], repo).code, 0);
+
+  const clean = sb.run(['audit', repo, '--expect', 'work', '--strict']);
+  assert.equal(clean.code, 0, clean.err);
+
+  sb.git(['config', '--local', 'user.name', 'other'], repo);
+  sb.git(['config', '--local', 'user.email', 'other@else.io'], repo);
+  fs.writeFileSync(path.join(repo, 'b.txt'), 'b');
+  assert.equal(sb.git(['add', 'b.txt'], repo).code, 0);
+  assert.equal(sb.git(['commit', '-q', '-m', 'c2'], repo).code, 0);
+
+  // 默认（无 --strict）保持退出码 0，不破坏存量脚本
+  assert.equal(sb.run(['audit', repo, '--expect', 'work']).code, 0);
+  const dirty = sb.run(['audit', repo, '--expect', 'work', '--strict']);
+  assert.equal(dirty.code, 2, dirty.out);
+  assert.match(dirty.out, /other@else\.io/);
+
+  const dirtyJson = sb.run(['audit', repo, '--expect', 'work', '--strict', '--json']);
+  assert.equal(dirtyJson.code, 2, dirtyJson.err);
+  assert.ok(JSON.parse(dirtyJson.out).authors.some((a) => a.polluted));
+
+  const noExpect = sb.run(['audit', repo, '--strict']);
+  assert.equal(noExpect.code, 1);
+  assert.match(noExpect.err, /--expect/);
+});
+
+test('current --format prompt：单行三态 + 非法值退出 1', () => {
+  const sb = makeSandbox();
+  sb.run(['add', 'work', '--name', '张三', '--email', 'zhangsan@corp.com']);
+  const repo = sb.repo('demo');
+
+  assert.equal(sb.run(['current', '--format', 'prompt'], repo).out, 'none');
+
+  sb.git(['config', '--local', 'user.name', 'someone'], repo);
+  sb.git(['config', '--local', 'user.email', 'someone@else.io'], repo);
+  assert.equal(sb.run(['current', '--format', 'prompt'], repo).out, 'manual');
+
+  assert.equal(sb.run(['use', 'work', '--local'], repo).code, 0);
+  assert.equal(sb.run(['current', '--format', 'prompt'], repo).out, 'work');
+
+  // 非仓库目录回落全局匹配
+  assert.equal(sb.run(['use', 'work']).code, 0);
+  assert.equal(sb.run(['current', '--format', 'prompt'], sb.home).out, 'work');
+
+  const bad = sb.run(['current', '--format', 'json']);
+  assert.equal(bad.code, 1);
+  assert.match(bad.err, /prompt/);
+});
+
+test('doctor 绑定体检：钩子/片段缺失/孤儿/目录失效/嵌套/漂移', () => {
+  const sb = makeSandbox();
+  sb.run(['add', 'work', '--name', '张三', '--email', 'zhangsan@corp.com']);
+  sb.run(['add', 'personal', '--name', 'tony', '--email', 'tony@me.dev']);
+  const workRoot = path.join(sb.home, 'work');
+  const ossRoot = path.join(workRoot, 'oss');
+  fs.mkdirSync(ossRoot, { recursive: true });
+  assert.equal(sb.run(['bind', 'work', '--dir', workRoot]).code, 0);
+  assert.equal(sb.run(['bind', 'personal', '--dir', ossRoot]).code, 0);
+
+  const gitidDir = path.dirname(sb.env.GITID_CONFIG);
+  const snippet = path.join(gitidDir, 'snippets', 'work.gitconfig');
+  const doctor = () => JSON.parse(sb.run(['doctor', '--json']).out);
+  const level = (report, id) => report.checks.find((c) => c.id === id).level;
+
+  let report = doctor();
+  assert.equal(level(report, 'bind-hook'), 'ok');
+  assert.equal(level(report, 'bind-snippet-missing'), 'ok');
+  assert.equal(level(report, 'bind-nesting'), 'info');
+  assert.equal(level(report, 'bind-snippet-drift'), 'ok');
+
+  // 缺钩子 → fail（整体退出码 2）
+  sb.git(['config', '--global', '--unset-all', 'include.path']);
+  report = doctor();
+  assert.equal(level(report, 'bind-hook'), 'fail');
+  assert.equal(sb.run(['doctor', '--json']).code, 2);
+  assert.equal(sb.run(['bind', 'work', '--dir', workRoot]).code, 0); // 重新物化恢复钩子与片段
+
+  // 片段缺失 → fail
+  fs.unlinkSync(snippet);
+  report = doctor();
+  assert.equal(level(report, 'bind-snippet-missing'), 'fail');
+
+  // 孤儿片段 → warn（ghost 无主；work 缺失由上一检查负责）
+  fs.writeFileSync(path.join(gitidDir, 'snippets', 'ghost.gitconfig'), '[user]\n\tname = x\n');
+  report = doctor();
+  assert.equal(level(report, 'bind-snippet-orphan'), 'warn');
+  assert.match(report.checks.find((c) => c.id === 'bind-snippet-orphan').message, /ghost/);
+
+  // 绑定目录不存在 → warn
+  assert.equal(sb.run(['bind', 'personal', '--dir', path.join(sb.home, 'mount', 'usb')]).code, 0);
+  report = doctor();
+  assert.equal(level(report, 'bind-dir-missing'), 'warn');
+
+  // 手改片段 → 漂移 warn（差异键可点名）
+  assert.equal(sb.run(['add', 'work', '--name', '张三', '--email', 'zhangsan@corp.com']).code, 0);
+  fs.appendFileSync(snippet, '[user]\n\tcompany = acme\n');
+  report = doctor();
+  const drift = report.checks.find((c) => c.id === 'bind-snippet-drift');
+  assert.equal(drift.level, 'warn');
+  assert.match(drift.message, /work/);
+});
+
+test('unbind/remove 回收前检测片段手改：如实警告后默认回收', () => {
+  const sb = makeSandbox();
+  sb.run(['add', 'work', '--name', '张三', '--email', 'zhangsan@corp.com']);
+  const dir = path.join(sb.home, 'work');
+  fs.mkdirSync(dir, { recursive: true });
+  assert.equal(sb.run(['bind', 'work', '--dir', dir]).code, 0);
+  const snippet = path.join(path.dirname(sb.env.GITID_CONFIG), 'snippets', 'work.gitconfig');
+  fs.appendFileSync(snippet, '[user]\n\tcompany = acme\n');
+
+  const un = sb.run(['unbind', 'work']);
+  assert.equal(un.code, 0, un.err);
+  assert.match(un.out, /手改/);
+  assert.match(un.out, /user\.company/);
+  assert.ok(!fs.existsSync(snippet));
+
+  // remove 同样提示
+  assert.equal(sb.run(['bind', 'work', '--dir', dir]).code, 0);
+  fs.appendFileSync(snippet, '[user]\n\tcompany = acme\n');
+  const rm = sb.run(['remove', 'work']);
+  assert.equal(rm.code, 0, rm.err);
+  assert.match(rm.out, /手改/);
+  assert.ok(!fs.existsSync(snippet));
 });

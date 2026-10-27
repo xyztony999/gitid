@@ -21,14 +21,18 @@ gitid add work     --name Ada --email ada@corp.com --signingkey KEY123 --gpgsign
 
 gitid use work                                 # switch the global identity
 gitid use personal --local                     # local override for this repo only
+gitid use work --dry-run                       # preview keys to write/clear — no changes
+gitid bind work --dir ~/work                   # bind the identity to a directory tree (includeIf)
 gitid current                                  # effective identity and per-key source
+gitid current --format prompt                  # one-line id/manual/none for shell prompts
 gitid scan ~/Projects                          # audit identities under a tree
 gitid scan ~/Projects --save                   # remember that tree as the default scan root
 gitid scan ~/Projects --format csv --output report.csv
 gitid import --scan ~/Projects                 # import unmatched (⚠) local identities
 gitid use work --repos ~/a --repos ~/b         # apply locally to several repos
 gitid audit --expect work                      # author histogram + mailmap suggestion
-gitid doctor                                   # environment checks (no tokens, no auto-fix)
+gitid audit --expect work --strict             # CI gate: exit 2 when polluted authors exist
+gitid doctor                                   # environment + directory-binding health checks
 gitid remote mirror https://gitee.com/<user>/<repo>.git
 ```
 
@@ -38,14 +42,16 @@ gitid remote mirror https://gitee.com/<user>/<repo>.git
 |---------|---------|
 | `add <id> --name --email [--signingkey] [--gpgsign] [--format openpgp\|ssh\|x509] [--set k=v]` | Create/update a profile. Omit `--format` so the profile does not declare `gpg.format` (apply will unset it). |
 | `list` | List identities (★ global ◆ local override) |
-| `use <id> [--local] [--repos <path>…]` / `local <id>` | Apply an identity. Default is global; `--local` or `--repos` writes each repo’s local config with full overwrite. |
-| `current` | Effective identity and the source of each key (local overrides global) |
+| `use <id> [--local] [--repos <path>…] [--dry-run]` / `local <id>` | Apply an identity. Default is global; `--local` or `--repos` writes each repo’s local config with full overwrite. `--dry-run` computes the exact diff without writing (batch preview exits 2 if any path would fail — usable as a preflight). |
+| `current [--format prompt]` | Effective identity and the source of each key (local > directory binding > global). `--format prompt` prints one line — `id` / `manual` / `none` — for shell prompts. |
+| `bind <id> --dir <path>` | Bind an identity to a directory tree: materializes a managed snippet + includeIf rule immediately (the directory may not exist yet); every repo under it, including future clones, inherits the identity. |
+| `unbind <id> [--dir <path>]` | Remove a directory binding and recycle its managed snippet; warns when the snippet was hand-edited. |
 | `unset [--local\|--global]` | Clear identity keys (default `--local`, including `gpg.format`) |
 | `remove <id>` | Delete a profile (does not touch already-written git config) |
 | `import [--as <id>] [--scan [dir]]` | Import the current global identity, or import ⚠ unmatched scan rows |
 | `scan [dir] [--depth N] [--save] [--format json\|markdown\|csv]` | Audit repos (✓ ok / ✗ missing / ⚠ unknown / ◆ local / ⊕ push mirror). `--save` is shared with the desktop app. |
-| `audit [repo] [--expect <id>]` | Aggregate authors; optional pollution vs an expected identity; print a mailmap suggestion (does **not** write `.mailmap`) |
-| `doctor` | Read-only environment check: git version, credential helper, SSH vs insteadOf, insteadOf conflicts |
+| `audit [repo] [--expect <id>] [--strict]` | Aggregate authors; optional pollution vs an expected identity; print a mailmap suggestion (does **not** write `.mailmap`). `--strict` gates: exit code 2 when polluted authors exist. |
+| `doctor` | Read-only environment check: git version, credential helper, SSH vs insteadOf, insteadOf conflicts, directory-binding health (include hook / missing & orphan snippets / dead bound dirs / nesting / snippet drift). |
 | `completion <bash\|zsh\|fish\|pwsh>` | Print a static completion script |
 | `remote [list \| mirror <url> \| unmirror] [--remote <name>]` | Per-repo push mirrors via multiple `pushurl`s. Fetch and credentials (GCM/SSH) are untouched. |
 | `credential [list \| login <host> \| set <host> <user> \| remove <host>]` | Credential pipe: tokens go stdin → git credential protocol → helper. gitid never stores or echoes them. Prefer `login` (GCM’s own window). |
@@ -72,10 +78,25 @@ gitid add work --name Ada --email ada@corp.com \
 
 Full help: `gitid help`.
 
+## Directory-bound identities (includeIf.gitdir)
+
+Bind an identity to a directory tree and every repo under it — including clones made later — inherits it, no per-repo local writes:
+
+```bash
+gitid bind work --dir ~/work            # bind: writes the managed snippet + includeIf rule now
+gitid unbind work --dir ~/work          # unbind and recycle the snippet
+```
+
+- Precedence is computed by git itself: **local > directory binding > global**. `gitid current` / `scan` label the source via `--show-origin` (▣ marks a directory binding).
+- Rules never land in `~/.gitconfig` itself: gitid maintains `includes.gitconfig` (includeIf rules) and `snippets/<id>.gitconfig` (identity keys) in its own config dir; the global config keeps a single stable include hook (ADR-018).
+- Snippets are gitid-managed artifacts: editing a profile or a global `use` refreshes them; `unbind` / `remove` recycles them, warning first if hand-edited.
+- One path binds one identity; ancestor/descendant nesting is allowed and the deeper directory wins. `gitid doctor` checks the whole chain (hook / snippets / dirs / nesting / drift).
+
 ## Design notes
 
 - **Profiles and git config are separate.** “Current identity” is a stateless name+email match against the store, so the UI cannot drift from git (ADR-002). There is no “already applied” flag and no background switcher.
 - **`use` is a full overwrite.** Switching to an identity without a signing key unsets `user.signingkey` / `commit.gpgsign` / `gpg.format`. extras, insteadOf rewrites and account selectors are cleared the same way (ADR-003/016/017).
+- **Directory bindings use native git includeIf.** Rules live only in managed snippets and git computes the effect — no daemon, no git hooks (ADR-018).
 - **Credentials are a pipe, not a vault.** Tokens travel stdin → git credential protocol → helper/keychain. They never land in `config.json`, logs, or IPC payloads. Profiles only store “which account to pick” (ADR-017).
 - **Atomic writes.** The store is written via tmp+rename, mode 0600 (ADR-007).
 
@@ -84,7 +105,7 @@ See [docs/design-decisions.md](./docs/design-decisions.md), [docs/object-model.m
 ## Development
 
 ```bash
-cd cli && npm test          # 29 sandbox e2e tests; isolated HOME, never touches real ~/.gitconfig
+cd cli && npm test          # 39 sandbox e2e tests; isolated HOME, never touches real ~/.gitconfig
 cd desktop && npm test      # core byte-identity + sandbox apply
 cd desktop && npm run build:renderer
 ```
@@ -133,7 +154,7 @@ git tag v0.1.0 && git push github v0.1.0 && git push origin v0.1.0
 |------|--------|
 | CLI | `cli/` (`bin/` + shared `lib/core.js` + tests) |
 | Desktop | `desktop/` (`main/` + Vue renderer + `scripts/`) |
-| Design docs | `docs/` (ADR-001–017 / object model / architecture) |
+| Design docs | `docs/` (ADR-001–018 / object model / architecture) |
 | CI/CD | `.github/workflows/` + `.workflow/` (Gitee Go) |
 
 ## License
