@@ -17,16 +17,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
       - name: 安装 xvfb（桌面端 Electron 全链路用例）
         run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
       - name: CLI e2e（沙箱 HOME 隔离）
         run: npm test
         working-directory: cli
       - name: 桌面端测试（core 一致性 + 沙箱 + xvfb 集成）
-        run: npm ci && npm run sync-core && npm test
+        run: pnpm install --frozen-lockfile && pnpm run sync-core && pnpm test
         working-directory: desktop
 
   build-linux:
@@ -34,15 +39,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm ci
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
         working-directory: desktop
       - name: 安装 rpm 打包链（electron-builder rpm 目标需 rpmbuild；fpm 由 app-builder 联网下载）
         run: sudo apt-get update -qq && sudo apt-get install -y -qq rpm
       - name: 构建 AppImage/deb/rpm（x64 + arm64）
-        run: npm run dist:linux
+        run: pnpm run dist:linux
         working-directory: desktop
       - uses: actions/upload-artifact@v4
         with:
@@ -59,13 +69,18 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm ci
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
         working-directory: desktop
       - name: 构建 NSIS 安装包(x64 + arm64)
-        run: npm run package:win
+        run: pnpm run package:win
         working-directory: desktop
       - uses: actions/upload-artifact@v4
         with:

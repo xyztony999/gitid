@@ -23,10 +23,10 @@ stages:
         inputs:
           command: |
             set -e
-            # 兜底确保 Node ≥ 18（构建机未预装或版本过低时装 22）
+            # 兜底确保 Node ≥ 22（pnpm 12 的要求；构建机未预装或版本过低时装 22）
             need_node=0
             if ! command -v node >/dev/null 2>&1; then need_node=1
-            elif [ "$(node -p 'Number(process.versions.node.split(".")[0])')" -lt 18 ]; then need_node=1; fi
+            elif [ "$(node -p 'Number(process.versions.node.split(".")[0])')" -lt 22 ]; then need_node=1; fi
             if [ "$need_node" = 1 ]; then
               curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash
               export NVM_DIR="$HOME/.nvm"
@@ -34,6 +34,7 @@ stages:
               nvm install 22
             fi
             node -v && npm -v
+            npm install -g pnpm@12 && pnpm -v
             (cd cli && npm test)
-            (cd desktop && npm ci && npm run package)
+            (cd desktop && pnpm install --frozen-lockfile && pnpm run package)
             ls -lh desktop/dist/*.AppImage desktop/dist/*.deb

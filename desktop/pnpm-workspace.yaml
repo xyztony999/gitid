@@ -1,0 +1,8 @@
+# pnpm 12 默认不执行依赖的安装脚本。
+# electron：postinstall 下载 Electron 二进制（缺了它 electron . 起不来）；esbuild：校验/就地启用原生二进制。两者放行。
+# core-js：postinstall 只打印赞助信息；fsevents：仅 macOS 的可选包。两者拒绝。
+allowBuilds:
+  electron: true
+  esbuild: true
+  core-js: false
+  fsevents: false

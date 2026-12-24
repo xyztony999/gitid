@@ -106,22 +106,22 @@ See [docs/design-decisions.md](./docs/design-decisions.md), [docs/object-model.m
 
 ```bash
 cd cli && npm test          # 39 sandbox e2e tests; isolated HOME, never touches real ~/.gitconfig
-cd desktop && npm test      # core byte-identity + sandbox apply
-cd desktop && npm run build:renderer
+cd desktop && pnpm test     # core byte-identity + sandbox apply
+cd desktop && pnpm run build:renderer
 ```
 
 ## Desktop (Electron + Vue 3 + Ant Design Vue)
 
-The desktop app uses the same store (`~/.config/gitid/config.json`). CLI changes show up live (file watch + broadcast). The tray can switch the global identity without opening the window.
+The desktop app uses the same store (`~/.config/gitid/config.json`). CLI changes show up live (file watch + broadcast). The tray can switch the global identity without opening the window. Building it needs Node.js 22+ and pnpm 12 (version pinned by `packageManager` in `desktop/package.json`).
 
 ```bash
 cd desktop
-npm install
-npm start          # production-shaped run
-npm run dev        # vite HMR + electron
-npm run package     # offline linux-arm64 AppImage + assembled deb → desktop/dist/
-npm run dist:linux  # linux x64+arm64 × AppImage/deb/rpm
-npm run package:win # Windows x64 + arm64 NSIS → desktop/dist/
+pnpm install
+pnpm start          # production-shaped run
+pnpm run dev        # vite HMR + electron
+pnpm run package     # offline linux-arm64 AppImage + assembled deb → desktop/dist/
+pnpm run dist:linux  # linux x64+arm64 × AppImage/deb/rpm
+pnpm run package:win # Windows x64 + arm64 NSIS → desktop/dist/
 ```
 
 Store path: Linux/macOS `~/.config/gitid/config.json` (XDG), Windows `%APPDATA%\gitid\config.json`. `$GITID_CONFIG` overrides it. Both shapes require `git` on PATH.

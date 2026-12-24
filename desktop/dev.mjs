@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * 开发模式：起 vite dev server + electron（渲染层热更新）。
- * 生产运行请用 npm start（构建 renderer-dist 后加载本地文件）。
+ * 生产运行请用 pnpm start（构建 renderer-dist 后加载本地文件）。
  * 端口默认 5273（GITID_DEV_PORT 可覆盖）。就绪检测校验响应含 gitid 标记：
  * 端口被其他项目（如占用 5173 的 exms）抢占时明确报错，绝不误载他人页面。
  */

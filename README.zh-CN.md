@@ -106,22 +106,22 @@ gitid unbind work --dir ~/work          # 解绑并回收片段
 
 ```bash
 cd cli && npm test                 # e2e 39 例，沙箱 HOME 隔离，不触碰真实 ~/.gitconfig
-cd desktop && npm test             # 核心字节一致 + 沙箱应用
-cd desktop && npm run build:renderer
+cd desktop && pnpm test            # 核心字节一致 + 沙箱应用
+cd desktop && pnpm run build:renderer
 ```
 
 ## 桌面端（Electron + Vue3 + AntD）
 
-与 CLI 共用同一份身份档案（`~/.config/gitid/config.json`），**CLI 的改动实时同步到界面**（档案监听广播），托盘可在不打开主窗口的情况下快速切换全局身份。
+与 CLI 共用同一份身份档案（`~/.config/gitid/config.json`），**CLI 的改动实时同步到界面**（档案监听广播），托盘可在不打开主窗口的情况下快速切换全局身份。构建桌面端需要 Node.js 22+ 与 pnpm 12（版本由 `desktop/package.json` 的 `packageManager` 钉住）。
 
 ```bash
 cd desktop
-npm install
-npm start          # 构建渲染层并启动（生产形态）
-npm run dev        # 开发模式（vite 热更新 + electron）
-npm run package     # 内网开发机：linux-arm64 AppImage + make-deb 离线装配 deb → desktop/dist/
-npm run dist:linux  # 联网/CI：linux x64+arm64 的 AppImage/deb/rpm（electron-builder 原生目标）
-npm run package:win # Windows x64 + arm64 NSIS 安装包 → desktop/dist/
+pnpm install
+pnpm start          # 构建渲染层并启动（生产形态）
+pnpm run dev        # 开发模式（vite 热更新 + electron）
+pnpm run package     # 内网开发机：linux-arm64 AppImage + make-deb 离线装配 deb → desktop/dist/
+pnpm run dist:linux  # 联网/CI：linux x64+arm64 的 AppImage/deb/rpm（electron-builder 原生目标）
+pnpm run package:win # Windows x64 + arm64 NSIS 安装包 → desktop/dist/
 ```
 
 配置档案位置：Linux/macOS 为 `~/.config/gitid/config.json`（XDG），Windows 为 `%APPDATA%\gitid\config.json`；`$GITID_CONFIG` 可覆盖。两形态均要求 `git` 在 PATH 上（桌面端只调用 git 自身，不内置）。
