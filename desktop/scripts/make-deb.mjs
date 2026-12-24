@@ -2,7 +2,7 @@
 /**
  * 离线装配 deb：基于 electron-builder 产物 dist/<arch>-unpacked，用系统 dpkg-deb 打包。
  * 不走 electron-builder 的 deb 目标——其依赖的 fpm 工具需从 github 下载（内网不可达）且仅 x86 版。
- * 在 npm run package 后自动执行；缺 dpkg-deb 的环境跳过并提示。
+ * 在 pnpm run package 后自动执行；缺 dpkg-deb 的环境跳过并提示。
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -25,7 +25,7 @@ const installDir = `/opt/${productName}`;
 const debPath = path.join(dist, `${productName}_${version}_arm64.deb`);
 
 if (!fs.existsSync(path.join(unpacked, execName))) {
-  console.error(`[make-deb] 缺少 ${unpacked}（含 ${execName}）——请先运行 npm run package`);
+  console.error(`[make-deb] 缺少 ${unpacked}（含 ${execName}）——请先运行 pnpm run package`);
   process.exit(1);
 }
 if (spawnSync('which', ['dpkg-deb']).status !== 0) {
